@@ -75,12 +75,24 @@ bounded is right; re-sorting per file is not. On a filesystem with 11.5M files
 that is 11.5M sorts to produce 20 rows. The heap costs `O(log n)` and only when
 an item actually qualifies.
 
-**Both report every entry twice when started from `/` on macOS.** APFS volume
+**Starting from `/` on macOS breaks both, in opposite directions.** APFS volume
 groups present a firmlinked directory such as `/Users` and its backing path
-`/System/Volumes/Data/Users` as the same inode reached two ways, on the same
-device — so mount-detection and path heuristics cannot tell them apart. This
-version de-duplicates directories by `(device, inode)`, which can. The same
-mechanism means hard-linked files are counted once rather than once per link.
+`/System/Volumes/Data/Users` as the same inode reached two ways, reporting the
+same device. Neither path heuristics nor `st_dev` comparison can separate them.
+
+- **Python** uses `os.path.ismount()`, which returns `False` for both, so it
+  descends both and **counts everything twice**.
+- **Go** enumerates real mount points via gosigar, so it skips
+  `/System/Volumes/Data` — and therefore **omits the entire user data volume**,
+  reporting only the sealed ~10GB system volume. *(Reasoned from its source;
+  not run against `/` here.)*
+- **This version** descends both and de-duplicates directories by
+  `(device, inode)`, which is the only thing that can see the aliasing. The
+  same mechanism counts a hard-linked file once rather than once per link.
+
+Strict single-mount semantics — what all three were reaching for — are correct
+on Linux, where every mount has its own `st_dev`. On macOS they produce the Go
+behaviour, which is almost certainly not what anyone wants from `disk_usage /`.
 
 **Neither reports unreadable paths.** A permission-denied subtree silently
 truncates the answer, which is the difference between "nothing large is in
@@ -131,6 +143,7 @@ comparable, and these are the places where they are not.
 | directory count | only directories containing files | every directory | every directory |
 | top-N algorithm | sort per file | guard then sort, with the freezing defect | bounded min-heap |
 | unreadable paths | ignored | ignored | reported, exit 1 |
+| skipped filesystems | not reported | not reported | listed, with `--cross` hint |
 | directory sizes | exclusive | exclusive | exclusive |
 
 Scale of the hard-link divergence, measured on one real home directory:
@@ -222,7 +235,7 @@ as a performance improvement, with every test still passing, because no test in
 this repo crosses a firmlink boundary.
 
 Since you would have to stat to confirm the inode anyway, the optimisation
-saves nothing. It is recorded here so it does not get proposed a third time.
+saves nothing. It is recorded here so it does not get proposed again.
 
 **`d_type`, by contrast, is reliable** — it agreed with `stat` on every entry
 sampled across both the System and Data volumes, and `std`'s
@@ -252,12 +265,15 @@ Three deliberate differences from the Python spinner:
   ticks every 5000 files, which couples update rate to filesystem speed. Time
   throttling looks the same on a slow network mount and a warm local SSD.
 
-Progress is reported **from inside the worker threads**, both at directory
-boundaries and every 512 entries within a directory. Reporting only between
-BFS levels — the obvious implementation — leaves the counter frozen for the
-entire time a level is being scanned, which on a tree containing one enormous
-directory (a Rust `target/debug/deps`, say) means minutes of apparent hang on
-exactly the trees where progress matters most.
+Progress is reported **from inside the worker threads**, once per 4,096-entry
+stat batch and again when a directory finishes. Reporting only between BFS
+levels — the obvious implementation — leaves the counter frozen for as long as
+a level takes, and a level containing a Rust `target/debug/deps` takes minutes.
+That is exactly when a user needs to see movement.
+
+Workers use `try_lock` on the display: if another thread is already drawing,
+the sample is dropped rather than queued. A worker must never block on a
+terminal.
 
 The figures shown are approximate and pre-de-duplication; only the final
 report is authoritative.
@@ -265,105 +281,113 @@ report is authoritative.
 As a library, `scan_with_progress` takes a callback and prints nothing itself,
 so an embedding tool decides whether and how progress is surfaced.
 
-Threads, and why the default is 4
----------------------------------
+Performance, and a wrong turn kept on the record
+-----------------------------------------------
 
-There are **two different regimes**, and they want different answers. Read the
-caveat below the table before treating the default as settled.
+The dominant cost in this workload is **how many times the kernel has to search
+a directory**, not how much data is asked for or how many threads are running.
+A `stat` returns size, mtime, nlink, dev and inode in one call; the expense is
+finding the thing you named.
 
-**Warm cache.** Metadata is already resident, so the walk is CPU-bound and
-limited by **filesystem metadata locks**. On an 18-core M5 Max, against a warm
-`/System/Library` (287,089 files):
+```
+lstat("/Users/josh/src/.../deps/libfoo.rlib")
+    → 10 directory lookups, the last inside a 995,542-entry B-tree
+
+statat(dirfd, "libfoo.rlib")
+    → 1
+```
+
+Decomposing a ~995,000-entry `target/debug/deps`:
+
+```
+readdir only (ls -f)                                       25.17s
+readdir + 1M stats, fts(3) relative paths, du, 1 thread    35.26s
+readdir + 1M stats, full paths, this tool, 4 threads       96.75s
+```
+
+`du` did a million stats in roughly ten seconds on **one** thread; this tool
+took roughly seventy on **four**. Not APFS pathology, not I/O latency, not lock
+contention — `du` reads the same directory on the same kernel and does not
+suffer. Switching to `statat` against a directory descriptor took the same
+tree, same four threads, measured back to back, from **96.75s to 10.51s — 9.2x**.
+
+### The wrong turn
+
+Before that was found, considerable effort went into tuning thread count. The
+table below is **obsolete**. It is kept because it is a clean example of
+optimising the wrong layer: it measures the scaling of work that should not
+have existed, which is exactly why adding threads bought so little.
+
+Warm `/System/Library` (287,089 files), 18-core M5 Max, **pre-`statat`**:
 
 | threads | wall | kernel CPU |
 |---|---|---|
 | 1 | 6.91s | 4.05s |
 | 2 | 3.79s | 5.29s |
-| **4** | **2.44s** | **7.39s** |
+| 4 | 2.44s | 7.39s |
 | 8 | 2.42s | 15.89s |
-| 16 | 2.43s | 31.92s |
 | 18 | 2.36s | 33.95s |
 
-Scaling effectively stops at four. Past that, wall-clock gains are small and
-inconsistent between runs while kernel CPU rises 4-5x every time — the extra
-threads are spinning in the kernel contending with each other, not reading
-disk. The default trades the last few percent for a quarter of the system
-load. Override with `-j`.
+The conclusion drawn at the time — "scaling stops at 4, everything past it is
+lock contention" — described a real symptom of a cause that had not been found.
+The threads were contending over redundant path resolution. Remove the
+redundancy and the shape changes entirely.
 
-**Cold cache — and this is the caveat the default rests on.** The same binary
-against a cold Rust `target/` tree, ~300GB with a very wide `debug/deps`:
+### What the default is, and why it is not trustworthy
 
-```
-545.90s real    1.42s user    29.31s sys    292MB peak RSS
-```
+**The default of 4 was derived from that obsolete model and has not been
+re-established.** One clean post-fix sample suggested 8 beats 4 (8.29s against
+10.51s) with a better CPU ratio, but repeated sweeps could not be reproduced:
+on a machine in real use, cache state moved by far more than the effect being
+measured — identical configurations varied by more than 20x across the session.
 
-**546 seconds of wall clock against 31 seconds of total CPU** — idle 94% of the
-time. That is not contention; contention shows as *high* sys, which is exactly
-what the warm table shows. This is I/O latency: cold metadata arriving as a
-chain of **dependent** random B-tree reads, each costing tens of microseconds,
-several million times over. NVMe supplies bandwidth and IOPS; it cannot shorten
-a dependent chain, and you cannot issue the next read until the current one
-returns.
+There are also two genuinely different regimes. Warm, the walk is CPU-bound.
+Cold, it is bound by I/O latency: a ~300GB cold tree measured **545.90s wall
+against 31s of total CPU**, idle 94% of the time waiting on dependent random
+reads. NVMe supplies bandwidth and IOPS but cannot shorten a dependent chain.
 
-So the table above measures the *warm* regime, and the default of 4 was chosen
-from it. In the cold regime more threads plausibly help, by keeping more
-independent chains in flight rather than fighting over locks. **That has not
-been measured** — a cold run costs nine minutes and a path can only be cold
-once. Treat 4 as validated for warm and repeat scans, and unvalidated for cold
-ones. `-j` exists for exactly this.
-
-**The table above is obsolete and kept only as a record of a wrong turn.**
-
-It measured thread scaling while every stat was doing far more work than it
-needed to. Decomposing a ~995,000-entry directory showed where the time really
-went:
-
-```
-readdir only (ls -f)                                25.17s
-readdir + 1M stats, fts(3) relative paths, 1 thread (du)    35.26s
-readdir + 1M stats, full paths, 4 threads (this tool)       96.75s
-```
-
-`du` did a million stats in roughly ten seconds on **one** thread. This tool
-took roughly seventy on **four**. Not APFS pathology, not I/O latency, not lock
-contention — `du` reads the same directory and does not suffer. The cost was
-that every `lstat` re-resolved eight parent path components and then looked the
-name up inside a 995,542-entry B-tree, where `fts(3)` holds a directory
-descriptor and passes a bare name.
-
-Stats now resolve against a directory fd via `statat`. Same tree, same four
-threads, measured back to back: **96.75s → 10.51s, a 9.2x improvement.** The
-thread-count work had been carefully parallelising waste; adding threads made
-the wasted work concurrent, which is why 8 threads had only bought 20%.
-
-**The thread default is therefore unvalidated.** It was chosen from the
-obsolete cost model. One clean post-fix sample suggested 8 threads beats 4
-(8.29s against 10.51s) with a better CPU ratio than before, but repeated sweeps
-could not be reproduced on a machine under real use — cache state moved by more
-than the effect being measured, several times. Benchmark it on an idle machine
-before trusting any number here; `-j` exists for that.
+So: benchmark on an idle machine before trusting any number here. `-j` exists
+for exactly that.
 
 Design notes
 ------------
 
-**Parallel by level.** The walk is breadth-first, with each level's directories
-read in parallel and the results merged serially in a deterministic order. The
-serial merge keeps the de-duplication sets lock-free and makes output identical
-from run to run, which matters for a tool whose main use is comparison against
-its own earlier output.
+**Stats resolve against a directory descriptor.** Each directory is opened
+once, and every entry is stat'd with `statat(dirfd, name, SYMLINK_NOFOLLOW)`.
+This is the single largest performance factor in the tool — see the threads
+section above for the measurement. `std::fs::DirEntry::metadata()` cannot do
+this: `DirEntry` stores the full path and `lstat`s it, and `read_dir` keeps its
+descriptor private. Plain relative paths would not work either, since they
+resolve against the process-global cwd, which cannot be correct for several
+threads sitting in different directories at once.
 
-**Paths are only built for candidates.** During the walk, a file's `PathBuf` is
-constructed only if it could actually enter the result set. On a tree with
-millions of files this is the difference between building a handful of paths
-and building one per file.
+**readdir is sequential, stat is not.** A directory stream has one position, so
+enumeration cannot be parallelised. Stat calls can be. Entries are collected in
+batches of `STAT_CHUNK` (4,096) and stat'd in parallel, which is what stops a
+million-entry directory from pinning the walk to one thread. Batching rather
+than collecting the whole listing keeps the buffered names bounded.
 
-**Not yet done.** Stat calls use full paths rather than `openat`/`fstatat`
-against a directory descriptor. See the threads section above for the
-measurement showing this is the binding constraint, not thread count.
+**Parallel by level, merged in bounded chunks.** The walk is breadth-first,
+with each level's directories read in parallel and results merged serially in a
+deterministic order. The serial merge keeps the de-duplication sets lock-free
+and makes output identical from run to run, which matters for a tool whose main
+use is comparison against its own earlier output. Merging happens every
+`MERGE_CHUNK` (2,048) directories rather than once per level, so peak memory
+tracks the chunk size instead of the widest level in the tree.
 
-**Also not done.** One enormous directory is read by a single thread, because
-`readdir` on a directory has no internal parallelism. A level containing such a
-directory finishes only when that thread does.
+**Paths are built only for candidates — with one exception.** A file's
+`PathBuf` is constructed only if it could actually enter the result set.
+**Hard-linked files are the exception**: their path is built unconditionally,
+because de-duplication is global and can only be resolved in the serial merge.
+On a hard-link-dense tree that is the dominant allocation — measured at ~858k
+paths and ~172MB, roughly 60% of peak RSS, of which about 85% is discarded once
+the entry proves to be a duplicate link. Fixable by gating path construction on
+a size threshold covering both categories; not yet done.
+
+**Still not done.** Enumeration of one enormous directory remains
+single-threaded, because `readdir` offers no parallelism. A level containing
+such a directory finishes only when that enumeration does — though its stats
+now proceed in parallel alongside it.
 
 License
 -------

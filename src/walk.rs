@@ -149,8 +149,8 @@ pub struct ScanOptions {
     /// resolving against a directory fd instead took the same tree from 96.75s
     /// to 10.51s on the same four threads. The thread work had been
     /// parallelising waste. The default of 4 was chosen from the old model and
-    /// has not been re-derived — see the README for why the re-measurement
-    /// could not be made to hold still.
+    /// has not been re-derived — see the README's performance section for why the
+    /// re-measurement could not be made to hold still.
     pub threads: usize,
 }
 
@@ -248,11 +248,12 @@ struct DirScan {
 /// by the worker threads as entries are stat'd, so hard-linked files that will
 /// later be collapsed are included here. Only [`ScanReport`] is authoritative.
 ///
-/// Reporting happens *inside* the workers, every [`PROGRESS_EVERY`] entries as
-/// well as at each directory boundary. Reporting only at directory boundaries
-/// is not enough: a single directory can hold hundreds of thousands of entries
-/// and is read by one thread, so the counter would sit frozen for minutes on
-/// exactly the trees where progress matters most.
+/// Reporting happens *inside* the workers: once per [`STAT_CHUNK`] batch of
+/// entries, and once more when a directory is finished. Reporting only between
+/// breadth-first levels — the obvious implementation — leaves the counter
+/// frozen for as long as a level takes, and a level containing one
+/// million-entry directory takes minutes. That is precisely when a user needs
+/// to see movement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Progress {
     pub dirs_visited: u64,
@@ -261,9 +262,6 @@ pub struct Progress {
     /// Breadth-first depth below the root, starting at 0.
     pub depth: usize,
 }
-
-/// How many directory entries a worker processes between progress reports.
-pub const PROGRESS_EVERY: u64 = 512;
 
 /// How many directory entries are stat'd in one parallel batch.
 ///
