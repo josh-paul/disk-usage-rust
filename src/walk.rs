@@ -3,11 +3,16 @@
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::Duration;
+
+use rustix::fd::OwnedFd;
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use std::time::SystemTime;
 
 use crate::topn::TopN;
@@ -139,11 +144,13 @@ pub struct ScanOptions {
     /// there by keeping more chains in flight. That has not been measured, so
     /// 4 is validated for warm and repeat scans and unvalidated for cold ones.
     ///
-    /// Note also that at one thread this is *slower* than `du` (6.9s vs 4.5s
-    /// on the same tree). `du` traverses with directory-relative paths via
-    /// `fts(3)`, while this calls `lstat` on a full path per entry and pays
-    /// the kernel to re-resolve every component. Closing that gap is the real
-    /// remaining optimisation; more threads is not.
+    /// **That table predates the switch to `statat` and is obsolete.** It
+    /// measured thread scaling while every stat was re-resolving a full path;
+    /// resolving against a directory fd instead took the same tree from 96.75s
+    /// to 10.51s on the same four threads. The thread work had been
+    /// parallelising waste. The default of 4 was chosen from the old model and
+    /// has not been re-derived — see the README for why the re-measurement
+    /// could not be made to hold still.
     pub threads: usize,
 }
 
@@ -458,6 +465,28 @@ fn read_directory(
         errors: Vec::new(),
     };
 
+    // One `open` for the directory, then every stat below is resolved
+    // against this descriptor. `du` does the same thing via `fts(3)`, and it
+    // is the single largest performance factor in this tool: a full-path
+    // `lstat` re-resolves every parent component and then looks the name up in
+    // the directory, which in a ~1M-entry directory is the expensive part.
+    // Measured on such a directory: 71s of stat time with full paths against
+    // ~10s single-threaded for `du` with relative ones.
+    let dirfd = match rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(errno) => {
+            scan.errors.push(WalkError {
+                path: dir.to_path_buf(),
+                error: io::Error::from(errno),
+            });
+            return scan;
+        }
+    };
+
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) => {
@@ -471,25 +500,41 @@ fn read_directory(
 
     counters.dirs.fetch_add(1, AtomicOrdering::Relaxed);
 
-    // Phase 1 collects entries sequentially, because readdir has no
-    // parallelism to offer. Phase 2 stats a batch in parallel, because lstat
-    // does. Splitting them is what stops one enormous directory from pinning
-    // the whole walk to a single thread.
-    let mut pending: Vec<fs::DirEntry> = Vec::with_capacity(STAT_CHUNK);
+    // Phase 1 collects names sequentially, because readdir has no parallelism
+    // to offer. Phase 2 stats a batch in parallel against the directory fd,
+    // because that does. Splitting them is what stops one enormous directory
+    // from pinning the whole walk to a single thread.
+    let mut pending: Vec<OsString> = Vec::with_capacity(STAT_CHUNK);
     for entry in entries {
         match entry {
-            Ok(entry) => pending.push(entry),
+            Ok(entry) => pending.push(entry.file_name()),
             Err(error) => scan.errors.push(WalkError {
                 path: dir.to_path_buf(),
                 error,
             }),
         }
         if pending.len() >= STAT_CHUNK {
-            stat_batch(&mut scan, &mut pending, counters, depth, on_progress);
+            stat_batch(
+                &mut scan,
+                &dirfd,
+                dir,
+                &mut pending,
+                counters,
+                depth,
+                on_progress,
+            );
         }
     }
     if !pending.is_empty() {
-        stat_batch(&mut scan, &mut pending, counters, depth, on_progress);
+        stat_batch(
+            &mut scan,
+            &dirfd,
+            dir,
+            &mut pending,
+            counters,
+            depth,
+            on_progress,
+        );
     }
 
     on_progress(counters.snapshot(depth));
@@ -504,34 +549,42 @@ fn read_directory(
 /// million paths.
 fn stat_batch(
     scan: &mut DirScan,
-    pending: &mut Vec<fs::DirEntry>,
+    dirfd: &OwnedFd,
+    dir: &Path,
+    pending: &mut Vec<OsString>,
     counters: &Counters,
     depth: usize,
     on_progress: &(dyn Fn(Progress) + Sync),
 ) {
-    // `DirEntry::metadata` does not traverse symlinks, so a symlink reports as
-    // a symlink rather than as whatever it points at.
-    let stats: Vec<io::Result<fs::Metadata>> =
-        pending.par_iter().map(|entry| entry.metadata()).collect();
+    // `SYMLINK_NOFOLLOW` so a symlink reports as a symlink rather than as
+    // whatever it points at. Resolving against `dirfd` means the kernel looks
+    // up one name instead of re-walking the whole path.
+    let stats: Vec<Result<rustix::fs::Stat, rustix::io::Errno>> = pending
+        .par_iter()
+        .map(|name| rustix::fs::statat(dirfd, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW))
+        .collect();
 
-    for (entry, meta) in pending.iter().zip(stats) {
-        let meta = match meta {
-            Ok(meta) => meta,
-            Err(error) => {
+    for (name, stat) in pending.iter().zip(stats) {
+        let stat = match stat {
+            Ok(stat) => stat,
+            Err(errno) => {
                 scan.errors.push(WalkError {
-                    path: entry.path(),
-                    error,
+                    path: dir.join(name),
+                    error: io::Error::from(errno),
                 });
                 continue;
             }
         };
-        let file_type = meta.file_type();
 
-        if file_type.is_dir() {
+        let kind = FileType::from_raw_mode(stat.st_mode as _);
+        let dev = stat.st_dev as u64;
+        let ino = stat.st_ino;
+
+        if kind == FileType::Directory {
             scan.subdirs.push(SubDir {
-                path: entry.path(),
-                dev: meta.dev(),
-                ino: meta.ino(),
+                path: dir.join(name),
+                dev,
+                ino,
             });
             continue;
         }
@@ -540,39 +593,53 @@ fn stat_batch(
         // not added to the directory total. The Go implementation excludes
         // them from the count but still adds their size, which makes its
         // directory totals disagree with its file count.
-        if !file_type.is_file() {
+        if kind != FileType::RegularFile {
             continue;
         }
 
-        let size = meta.len();
-        let modified = meta.modified().ok();
+        let size = stat.st_size as u64;
+        let modified = mtime_to_system_time(stat.st_mtime, stat.st_mtime_nsec as u32);
         counters.files.fetch_add(1, AtomicOrdering::Relaxed);
         counters.bytes.fetch_add(size, AtomicOrdering::Relaxed);
 
-        if meta.nlink() > 1 {
+        if stat.st_nlink as u64 > 1 {
             // Deferred: another directory may hold a link to this same inode,
             // and only the serial merge can see the whole picture.
             scan.linked.push(LinkedFile {
                 size,
                 modified,
-                path: entry.path(),
-                dev: meta.dev(),
-                ino: meta.ino(),
+                path: dir.join(name),
+                dev,
+                ino,
             });
             continue;
         }
 
         scan.file_count += 1;
         scan.exclusive_size += size;
+        // The path is materialised only for a file that is actually a
+        // candidate for the result set.
         if scan.top_files.admits(|smallest| size > smallest.size) {
             scan.top_files.push(FileEntry {
                 size,
                 modified,
-                path: entry.path(),
+                path: dir.join(name),
             });
         }
     }
 
     pending.clear();
     on_progress(counters.snapshot(depth));
+}
+
+/// Convert a raw mtime into a `SystemTime`, tolerating timestamps before the
+/// epoch rather than panicking on them.
+fn mtime_to_system_time(secs: i64, nsecs: u32) -> Option<SystemTime> {
+    let base = SystemTime::UNIX_EPOCH;
+    if secs >= 0 {
+        base.checked_add(Duration::new(secs as u64, nsecs))
+    } else {
+        base.checked_sub(Duration::new(secs.unsigned_abs(), 0))
+            .and_then(|t| t.checked_add(Duration::new(0, nsecs)))
+    }
 }

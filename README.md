@@ -252,13 +252,36 @@ been measured** — a cold run costs nine minutes and a path can only be cold
 once. Treat 4 as validated for warm and repeat scans, and unvalidated for cold
 ones. `-j` exists for exactly this.
 
-The same measurement shows the honest limit of this implementation: **at one
-thread it is slower than `du`** (6.9s against 4.5s). `du` traverses using
-directory-relative paths via `fts(3)`; this calls `lstat` on a full path per
-entry and pays the kernel to re-resolve every component. All of the advantage
-here is parallelism sitting on top of worse per-call efficiency. Closing that
-gap — `openat`/`fstatat` against a directory descriptor — is the real remaining
-optimisation. More threads is a dead end, and the table is why.
+**The table above is obsolete and kept only as a record of a wrong turn.**
+
+It measured thread scaling while every stat was doing far more work than it
+needed to. Decomposing a ~995,000-entry directory showed where the time really
+went:
+
+```
+readdir only (ls -f)                                25.17s
+readdir + 1M stats, fts(3) relative paths, 1 thread (du)    35.26s
+readdir + 1M stats, full paths, 4 threads (this tool)       96.75s
+```
+
+`du` did a million stats in roughly ten seconds on **one** thread. This tool
+took roughly seventy on **four**. Not APFS pathology, not I/O latency, not lock
+contention — `du` reads the same directory and does not suffer. The cost was
+that every `lstat` re-resolved eight parent path components and then looked the
+name up inside a 995,542-entry B-tree, where `fts(3)` holds a directory
+descriptor and passes a bare name.
+
+Stats now resolve against a directory fd via `statat`. Same tree, same four
+threads, measured back to back: **96.75s → 10.51s, a 9.2x improvement.** The
+thread-count work had been carefully parallelising waste; adding threads made
+the wasted work concurrent, which is why 8 threads had only bought 20%.
+
+**The thread default is therefore unvalidated.** It was chosen from the
+obsolete cost model. One clean post-fix sample suggested 8 threads beats 4
+(8.29s against 10.51s) with a better CPU ratio than before, but repeated sweeps
+could not be reproduced on a machine under real use — cache state moved by more
+than the effect being measured, several times. Benchmark it on an idle machine
+before trusting any number here; `-j` exists for that.
 
 Design notes
 ------------
