@@ -169,6 +169,66 @@ supplies them. Treat used-inode counts as meaningful on APFS and the
 total/free figures as advisory. Contributions that identify the cause are
 welcome.
 
+Unverified curiosity: does `du -x` stop at a volume-group boundary?
+------------------------------------------------------------------
+
+`du -x` is documented as "stay on one filesystem", implemented as a device
+comparison. Since `/` and `/System/Volumes/Data` share an `st_dev` on an APFS
+volume group, `du -x /` should fail to stop at that boundary — the same defect
+this tool's `one_filesystem` check has, for the same reason.
+
+If so, `du` gets the right answer anyway, by accident. Its hard-link
+de-duplication is keyed on `(dev, ino)`, and a firmlinked file has identical
+`dev` and `ino` under both paths, so machinery written for hard links in the
+1970s silently absorbs a filesystem feature from 2019. It would traverse
+everything twice and still print a correct total.
+
+Not confirmed — `du -x /` is a multi-minute run and has not been done here.
+Recorded as a curiosity worth checking sometime, because if it holds it is a
+nice artifact of how long a good primitive survives.
+
+Rejected optimisation: de-duplicating before the stat
+-----------------------------------------------------
+
+`readdir` returns more than a name. A `struct dirent` also carries `d_type`
+(file / directory / symlink) and `d_ino` (the inode number). That makes an
+optimisation look obvious: check `d_ino` against the already-seen set *before*
+paying for a stat, and skip the syscall entirely for entries that turn out to
+be additional hard links. On a tree where 86% of one directory is hard-linked,
+that sounds like a large win.
+
+**It is unsound on macOS, and it fails in exactly the case this tool exists to
+handle.**
+
+On the sealed System volume, a firmlinked directory's entry carries a
+*synthetic* inode number that has nothing to do with the object it names. Only
+`stat` resolves it. Run `cargo run --example dirent_ino_check -- /` and see:
+
+```
+/Users         d_ino 1152921500312571374   stat ino 18488
+/Applications  d_ino 1152921500311879701   stat ino 18492
+/private       d_ino 1152921500312571455   stat ino 17512
+/opt           d_ino 1152921500312571454   stat ino 18497
+/Volumes       d_ino 1152921500312571375   stat ino 18498
+```
+
+Those `d_ino` values sit around 2^60. The real inode for `/Users` is 18488 —
+the same number `/System/Volumes/Data/Users` reports, which is the entire basis
+for de-duplicating them.
+
+So an implementation trusting `d_ino` would see two distinct objects where
+there is one, and **the double-counting bug would return** — quietly, presented
+as a performance improvement, with every test still passing, because no test in
+this repo crosses a firmlink boundary.
+
+Since you would have to stat to confirm the inode anyway, the optimisation
+saves nothing. It is recorded here so it does not get proposed a third time.
+
+**`d_type`, by contrast, is reliable** — it agreed with `stat` on every entry
+sampled across both the System and Data volumes, and `std`'s
+`DirEntry::file_type()` already uses it, falling back to a stat only when the
+filesystem reports `DT_UNKNOWN`.
+
 Progress
 --------
 
