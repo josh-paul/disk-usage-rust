@@ -1,0 +1,30 @@
+[package]
+name = "disk_usage"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+authors = ["Josh Paul"]
+license = "Apache-2.0"
+description = "Walk a filesystem from a starting location and report partition usage, inode usage, the largest directories, and the largest files."
+repository = "https://github.com/josh-paul/disk-usage-rust"
+readme = "README.md"
+keywords = ["disk", "usage", "filesystem", "du"]
+categories = ["command-line-utilities", "filesystem"]
+
+[lib]
+name = "disk_usage"
+path = "src/lib.rs"
+
+[[bin]]
+name = "disk_usage"
+path = "src/main.rs"
+
+[dependencies]
+rayon = "1"
+rustix = { version = "1", features = ["fs"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
